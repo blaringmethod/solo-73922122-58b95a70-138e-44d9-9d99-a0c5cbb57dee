@@ -1,0 +1,11 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - app-data:/data   # SQLite 落盘，容器重建不丢数据
+    restart: unless-stopped
+
+volumes:
+  app-data:
