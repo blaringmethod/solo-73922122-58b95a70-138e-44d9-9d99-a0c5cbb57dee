@@ -16,7 +16,8 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from .core import attested_readings, build_plan
-from .db import connect, init_db
+from .db import (add_checklist_items, connect, create_checklist, init_db,
+                 new_token)
 
 MAX_VOLUMES = 12  # 最多登记 12 卷原拓
 
@@ -38,7 +39,7 @@ app = FastAPI(
         "即为有据（互引成圈同样适用）。给定卷数与总调取时间上限，试算一组调卷方案；"
         "核完一卷后回报相符条目，该卷退出后续建议，重算时只以实际相符的条目为出处。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -81,8 +82,13 @@ class PlanIn(BaseModel):
 class ReportIn(BaseModel):
     matched_codes: list[str] = Field(
         default_factory=list,
-        description="该卷中核对相符的条目代码（未列入的计划条目记为不符）",
+        description="该卷中核对相符的条目代码；所用清单里未报相符的条目记为核而不符",
         examples=[["甲"]])
+    checklist_token: str | None = Field(
+        default=None,
+        description=("回报凭据：/plan 分配给该卷的 checklist_token。"
+                     "同卷出现过不同清单时必须带；同卷只有一种清单内容时可省略。"),
+        examples=["a1b2c3d4e5f6"])
 
 
 # ---------- 数据装载 ----------
@@ -181,8 +187,7 @@ def make_plan(body: PlanIn, conn=Depends(get_db)):
                         matched_ids, body.max_volumes, body.max_minutes)
     code_of = {rid: r["code"] for rid, r in readings.items()}
 
-    # 每次试算都重存待核清单，供回报时登记"核过但未相符"的条目
-    conn.execute("DELETE FROM plan_items")
+    # 试算失败不改动任何已发出的待核清单：无解不是一份可回报的清单
     if not result["feasible"]:
         conn.commit()
         resp = {
@@ -202,18 +207,20 @@ def make_plan(body: PlanIn, conn=Depends(get_db)):
                                "两道上限无法同时满足，请放宽后再试。")
         return resp
 
+    # 每次试算都新建待核清单快照（不删旧的）：同事重算不会覆盖校勘员
+    # 手上那份清单，凭快照里的 token 随时可按原清单回报。
     vol_by_id = {v["id"]: v for v in unchecked}
     now = _now()
     plan_volumes = []
     for vid, items in sorted(result["assignments"].items()):
-        for rid in items:
-            conn.execute(
-                "INSERT INTO plan_items(volume_id, reading_id, created_at) "
-                "VALUES (?, ?, ?)", (vid, rid, now))
+        token = new_token()
+        checklist_id = create_checklist(conn, vid, token, now)
+        add_checklist_items(conn, checklist_id, items)
         plan_volumes.append({
             "volume_id": vid,
             "label": vol_by_id[vid]["label"],
             "minutes": vol_by_id[vid]["minutes"],
+            "checklist_token": token,
             "checklist": [{"reading_id": rid, "code": code_of[rid]} for rid in items],
         })
     conn.commit()
@@ -230,6 +237,38 @@ def make_plan(body: PlanIn, conn=Depends(get_db)):
         "unattested_before": [code_of[r] for r in result["unattested_before"]],
         "volumes": plan_volumes,
     }
+
+
+def _resolve_checklist(conn, vid: int, token: str | None) -> set[int]:
+    """确定本次回报所用清单（即报相符的比对基准）。
+
+    - 带凭据：凭据必须属于本卷，否则 422（此时不写任何账）。
+    - 不带凭据：本卷仅一种清单内容时自动采用（含旧版迁移来的清单）；
+      同卷出现过不同清单内容时 409，提示补交凭据。
+    """
+    checklists = [dict(row) for row in conn.execute(
+        "SELECT id, token FROM plan_checklists WHERE volume_id = ? "
+        "ORDER BY id", (vid,))]
+    items_of = {}
+    for row in conn.execute(
+            "SELECT checklist_id, reading_id FROM checklist_items "
+            "WHERE checklist_id IN (SELECT id FROM plan_checklists WHERE volume_id = ?)",
+            (vid,)):
+        items_of.setdefault(row["checklist_id"], set()).add(row["reading_id"])
+    contents = {c["id"]: frozenset(items_of.get(c["id"], set())) for c in checklists}
+
+    if token is not None:
+        own = [c for c in checklists if c["token"] == token]
+        if not own:
+            raise HTTPException(422, "回报凭据无效或不属于该卷")
+        return set(items_of.get(own[0]["id"], set()))
+
+    if len(set(contents.values())) > 1:
+        raise HTTPException(
+            409, "该卷曾出现多种待核清单，请附带清单对应的 checklist_token 后再回报")
+    if checklists:
+        return set(items_of.get(checklists[0]["id"], set()))
+    return set()  # 本卷从未出现在任何清单：按旧格式接收，只记实际相符的条目
 
 
 @app.post("/volumes/{label}/report", tags=["校勘流程"], summary="回报一卷的核对结果")
@@ -253,22 +292,25 @@ def report_volume(label: str, body: ReportIn, conn=Depends(get_db)):
     if outsiders:
         raise HTTPException(422, f"条目不在该卷可核范围内: {outsiders}")
 
+    planned = _resolve_checklist(conn, vid, body.checklist_token)
     matched_now = {id_of[c] for c in body.matched_codes}
-    planned = {row["reading_id"] for row in conn.execute(
-        "SELECT reading_id FROM plan_items WHERE volume_id = ?", (vid,))}
     attested_before = attested_readings(list(readings), citations, matched_before)
 
     now = _now()
-    conn.execute("INSERT INTO reports(volume_id, reported_at) VALUES (?, ?)",
-                 (vid, now))
-    # 计划内或实际相符的条目都落一条核对结果；计划内未回报的记为不符
-    for rid in sorted(planned | matched_now):
-        conn.execute(
-            "INSERT OR IGNORE INTO verifications(volume_id, reading_id, matched, "
-            "checked_at) VALUES (?, ?, ?, ?)",
-            (vid, rid, 1 if rid in matched_now else 0, now))
-    conn.execute("DELETE FROM plan_items WHERE volume_id = ?", (vid,))
-    conn.commit()
+    try:
+        # reports.volume_id 唯一：并发/重试时由数据库兜底，每卷只成功回报一次
+        conn.execute("INSERT INTO reports(volume_id, reported_at) VALUES (?, ?)",
+                     (vid, now))
+        # 只把本次所用清单里未报相符的条目记为核而不符；清单外的一概不记
+        for rid in sorted(planned | matched_now):
+            conn.execute(
+                "INSERT OR IGNORE INTO verifications(volume_id, reading_id, matched, "
+                "checked_at) VALUES (?, ?, ?, ?)",
+                (vid, rid, 1 if rid in matched_now else 0, now))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        raise HTTPException(409, f"该卷已回报过，不能重复回报: {label}")
 
     attested_after = attested_readings(list(readings), citations,
                                        list(matched_before) + list(matched_now))
@@ -325,7 +367,8 @@ def state(conn=Depends(get_db)):
 
 @app.post("/admin/reset", tags=["管理"], summary="清空全部数据（便于重新试算）")
 def reset(conn=Depends(get_db)):
-    for table in ("plan_items", "verifications", "reports", "volume_entries",
+    for table in ("checklist_items", "plan_checklists", "plan_items",
+                  "verifications", "reports", "volume_entries",
                   "volumes", "citations", "readings"):
         conn.execute(f"DELETE FROM {table}")
     conn.commit()
